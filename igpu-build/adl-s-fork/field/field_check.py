@@ -335,12 +335,14 @@ def cmd_write_receipt(args):
 IDENTIFIER_PATTERN = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+"
 UUID_PATTERN = r"(?:[0-9A-Fa-f]{32}|[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})"
 NUMBER_PATTERN = r"(?:0[xX][0-9A-Fa-f]+|[0-9]+)"
+METRIC_PATTERN = rf"(?:{NUMBER_PATTERN}|\?\?\?\?)"
 LOADED_HEADER = re.compile(
     r"Index\s+Refs\s+Address\s+Size\s+Wired\s+Name\s+\(Version\)\s+UUID\s+<Linked Against>"
 )
 LOADED_ROW = re.compile(
-    rf"(?P<index>[0-9]+)\s+[0-9]+\s+{NUMBER_PATTERN}\s+{NUMBER_PATTERN}\s+{NUMBER_PATTERN}"
-    rf"\s+(?P<identifier>{IDENTIFIER_PATTERN})\s+\([^()\s]+\)\s+(?P<uuid>{UUID_PATTERN})"
+    rf"(?P<index>[0-9]+)\s+(?P<refs>[0-9]+)\s+(?P<address>{METRIC_PATTERN})"
+    rf"\s+(?P<size>{METRIC_PATTERN})\s+(?P<wired>{METRIC_PATTERN})"
+    rf"\s+(?P<identifier>{IDENTIFIER_PATTERN})\s+\([^()\s]+\)\s+(?P<uuid>{UUID_PATTERN}|no UUID)"
     r"(?:\s+<(?:[0-9]+(?:\s+[0-9]+)*)?>)?"
 )
 
@@ -353,6 +355,7 @@ def normalized_uuid(value):
 
 def loaded_records(text):
     # 只接受完整数据行；明确表头才足以表达空表，任意空输出不作缺席证据。
+    # --show all 中未加载扩展固定输出 Index=0、Refs=0（可重复），无代码扩展地址/尺寸为 ???? 且 UUID 为 no UUID。
     records = []
     indexes = set()
     header = False
@@ -372,10 +375,26 @@ def loaded_records(text):
             header = True
             continue
         match = LOADED_ROW.fullmatch(line)
-        if not match or int(match["index"]) in indexes:
-            raise ValueError("加载清单含未知、截断或重复索引行")
-        indexes.add(int(match["index"]))
-        records.append((match["identifier"], normalized_uuid(match["uuid"])))
+        if not match:
+            raise ValueError("加载清单含未知或截断行")
+        idx = int(match["index"])
+        refs = int(match["refs"])
+        if idx == 0:
+            if refs != 0:
+                raise ValueError("未加载索引 0 的引用计数必须为 0")
+        else:
+            if idx in indexes:
+                raise ValueError("加载清单含重复正整数索引行")
+            indexes.add(idx)
+        metrics = (match["address"], match["size"], match["wired"])
+        unknown_metrics = sum(item == "????" for item in metrics)
+        if unknown_metrics not in (0, 3):
+            raise ValueError("加载清单地址/尺寸占位符不完整")
+        raw_uuid = match["uuid"]
+        if unknown_metrics == 3 and idx > 0 and raw_uuid != "no UUID":
+            raise ValueError("已加载二进制扩展缺少内存地址与尺寸")
+        parsed_uuid = None if raw_uuid == "no UUID" else normalized_uuid(raw_uuid)
+        records.append((idx, match["identifier"], parsed_uuid))
     if not records and not header:
         raise ValueError("加载清单没有完整数据或明确空表头")
     return records
@@ -391,7 +410,8 @@ def cmd_loaded(args):
     except (OSError, ValueError) as exc:
         print("loaded=unknown")
         fail(f"无法确认加载身份：{exc}")
-    matches = [item_uuid for identifier, item_uuid in records if identifier == args.identifier]
+    # 仅已加载进内核的正整数索引行可作为 loaded=yes 证据，Index=0 未加载行绝不放行。
+    matches = [item_uuid for idx, identifier, item_uuid in records if identifier == args.identifier and idx > 0]
     if not matches:
         print("loaded=no")
     elif len(matches) > 1:
@@ -473,7 +493,7 @@ def inspect_identifiers(text):
 
 
 NATIVE_COLLECTION_HEADER = re.compile(
-    rf"(?P<kind>boot|system|sys|auxiliary|aux) kernel collection at (?P<path>/.+) \((?P<uuid>{UUID_PATTERN})\):"
+    rf"(?P<kind>(?i:boot|system|sys|auxiliary|aux)) kernel collection at (?P<path>/.+) \((?P<uuid>{UUID_PATTERN})\):"
 )
 
 
@@ -520,14 +540,26 @@ def native_inspect_identifiers(text, expected_path):
                 or not path.startswith("/") or "\x00" in path:
             raise ValueError("inspect 组件身份/版本/路径不完整")
         if len(fields) == 4 and fields[3].strip():
-            ext_uuid = re.fullmatch(rf"\(({UUID_PATTERN})\)", fields[3].strip())
-            if not ext_uuid:
-                raise ValueError("inspect 组件 UUID 无效")
-            normalized_uuid(ext_uuid[1])
+            ext_field = fields[3].strip()
+            if ext_field not in ("no UUID", "(no UUID)"):
+                ext_uuid = re.fullmatch(rf"\(({UUID_PATTERN})\)", ext_field)
+                if not ext_uuid:
+                    raise ValueError("inspect 组件 UUID 无效")
+                normalized_uuid(ext_uuid[1])
         collections[current].append(identifier)
-    if current is None or expected_path not in collections:
+    if current is None:
         raise ValueError("inspect 没有指定磁盘集合的完整信息")
-    return collections[expected_path]
+    if expected_path.startswith("/Library/"):
+        ssv_path = "/System/Volumes/Data" + expected_path
+        if expected_path in collections and ssv_path in collections:
+            raise ValueError("inspect 集合路径重复")
+        if expected_path in collections:
+            return collections[expected_path]
+        if ssv_path in collections:
+            return collections[ssv_path]
+    elif expected_path in collections:
+        return collections[expected_path]
+    raise ValueError("inspect 没有指定磁盘集合的完整信息")
 
 
 def cmd_absent(args):
@@ -537,7 +569,7 @@ def cmd_absent(args):
             raise ValueError("必须提供两个不同且完整的 identifier")
         text = pathlib.Path(args.file).read_text(encoding="utf-8")
         if args.kind == "loaded":
-            identifiers = [identifier for identifier, _ in loaded_records(text)]
+            identifiers = [identifier for _, identifier, _ in loaded_records(text)]
         elif args.collection_path:
             identifiers = native_inspect_identifiers(text, args.collection_path)
         else:

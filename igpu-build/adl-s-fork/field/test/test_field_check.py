@@ -109,6 +109,43 @@ class LoadedTests(unittest.TestCase):
     def test_read_failure_is_unknown(self):
         self.assert_unknown(read_error=OSError("fixture unreadable"))
 
+    def test_unloaded_zero_index_target_cannot_report_loaded(self):
+        unloaded_target = (
+            "No variant specified, falling back to release\n"
+            + LOADED_HEADER
+            + f"    0    0 0xffffff7f96626000 0xb000 0xb000 {TGL_ID} (16.0.3) {UUID} <>\n"
+            + "    0    0 ???? ???? ???? com.apple.driver.AppleMobileDevice (4.0) no UUID <>\n"
+        )
+        status, output, _ = invoke("loaded", "fixture.txt", TGL_ID, UUID, text=unloaded_target)
+        self.assertEqual((status, output), (0, "loaded=no"))
+
+    def test_loaded_positive_index_with_no_uuid_is_wrong_uuid(self):
+        codeless_loaded = (
+            LOADED_HEADER
+            + f"    5    0 ???? ???? ???? {TGL_ID} (16.0.3) no UUID <>\n"
+        )
+        status, output, _ = invoke("loaded", "fixture.txt", TGL_ID, UUID, text=codeless_loaded)
+        self.assertEqual((status, output), (0, "loaded=wrong-uuid"))
+
+    def test_invalid_zero_refs_duplicate_pos_index_or_mixed_metrics_is_unknown(self):
+        for bad in (
+            LOADED_HEADER + f"    0    1 0x1000 0x1000 0x1000 com.example.Bad (1.0) {UUID} <>\n",
+            LOADED_HEADER + TARGET_LINE + TARGET_LINE.replace(TGL_ID, "com.example.DupIndex"),
+            LOADED_HEADER + "    0    0 0x1000 ???? 0x1000 com.example.Mixed (1.0) no UUID <>\n",
+            LOADED_HEADER + f"    1    0 ???? ???? ???? com.example.BadLoaded (1.0) {UUID} <>\n",
+        ):
+            with self.subTest(bad=bad):
+                self.assert_unknown(text=bad)
+
+
+REAL_25G83_AUX_ALL = (
+    "No variant specified, falling back to release\n"
+    "Index Refs Address            Size       Wired      Name (Version) UUID <Linked Against>\n"
+    "    0    0 0xffffff7f96626000 0xb000     0xb000     com.highpoint-tech.kext.HighPointIOP (4.4.5) DDDD0000-0000-0000-0000-000000000001 <>\n"
+    "    0    0 ????               ????       ????       com.apple.driver.AppleMobileDevice (4.0) no UUID <>\n"
+    "    0    0 0xffffff7f96635000 0x7e000    0x7e000    com.highpoint-tech.kext.HighPointRR (4.22.1) DDDD0000-0000-0000-0000-000000000002 <>\n"
+)
+
 
 class AbsentLoadedTests(unittest.TestCase):
     def assert_result(self, text, result, status=0, **fixture):
@@ -144,6 +181,17 @@ class AbsentLoadedTests(unittest.TestCase):
     def test_read_failure_is_unknown(self):
         self.assert_result("", "unknown", status=1, read_error=OSError("fixture unreadable"))
 
+    def test_real_25g83_unloaded_aux_all_rows_are_absent(self):
+        self.assert_result(REAL_25G83_AUX_ALL, "yes")
+
+    def test_unloaded_zero_index_or_codeless_target_is_present(self):
+        for extra in (
+            f"    0    0 0xffffff7f96700000 0x4000 0x4000 {TGL_ID} (16.0.3) {UUID} <>\n",
+            f"    0    0 ????               ????   ????   {GATE_ID} (0.2.2) no UUID <>\n",
+        ):
+            with self.subTest(extra=extra):
+                self.assert_result(REAL_25G83_AUX_ALL + extra, "no")
+
 
 class EmptyLoadedTests(unittest.TestCase):
     def assert_empty(self, text, result, status=0, **fixture):
@@ -156,6 +204,7 @@ class EmptyLoadedTests(unittest.TestCase):
 
     def test_any_record_is_not_empty(self):
         self.assert_empty(LOADED_HEADER + OTHER_LINE, "no")
+        self.assert_empty(REAL_25G83_AUX_ALL, "no")
 
     def test_blank_or_error_output_is_unknown(self):
         for text in ("", " \r\n", "Unknown option\n", LOADED_HEADER + "3 0 truncated\n"):
@@ -288,6 +337,25 @@ class NativeInspectTests(unittest.TestCase):
                                 + NATIVE_INSPECT.removeprefix("No variant specified, falling back to release\n"),
                                 "yes", path=aux_path)
             self.result(empty_hdr + "unexpected error line\n", "unknown", 1, path=aux_path)
+
+    def test_auxiliary_ssv_firmlink_case_and_codeless_no_uuid_rows(self):
+        aux_path = "/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
+        ssv_path = "/System/Volumes/Data" + aux_path
+        uuid_str = "BBBB0000-0000-0000-0000-000000000002"
+        ssv_text = (
+            "No variant specified, falling back to release\n"
+            f"Auxiliary kernel collection at {ssv_path} ({uuid_str}):\n"
+            "Extension Information:\n"
+            "com.highpoint-tech.kext.HighPointIOP\t4.4.5\t/Library/Extensions/HighPointIOP.kext\t(DDDD0000-0000-0000-0000-000000000001)\n"
+            "com.apple.driver.AppleMobileDevice\t4.0\t/Library/Apple/System/Library/Extensions/AppleMobileDevice.kext\t(no UUID)\n"
+            "com.apple.driver.AppleMobileDevice.Extra\t4.0\t/Library/Apple/System/Library/Extensions/AppleMobileDevice.kext\tno UUID\n"
+        )
+        self.result(ssv_text, "yes", path=aux_path)
+        self.result(ssv_text.replace("com.apple.driver.AppleMobileDevice\t", f"{GATE_ID}\t"), "no", path=aux_path)
+        # Non-/Library paths must NOT silently match /System/Volumes/Data prefix
+        non_lib = "/fixtures/other.kc"
+        non_lib_ssv = ssv_text.replace(ssv_path, "/System/Volumes/Data" + non_lib)
+        self.result(non_lib_ssv, "unknown", 1, path=non_lib)
 
 
 def gate_node(**overrides):

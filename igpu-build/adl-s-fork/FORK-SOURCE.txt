@@ -1,4 +1,4 @@
 repo=https://github.com/wkin-t/IntelIGPU-Tahoe
 branch=adl-s
-commit=6ad8050ccb4ea0a74ed0d44d824c496c761e78f8
+commit=8de3b953442048b844f0ba953d2449ff71fc4bbd
 prebuilt_run=45973861159

@@ -263,8 +263,14 @@ case "$1" in
       printf 'No variant specified, falling back to release\nauxiliary kernel collection at %s (BBBB0000-0000-0000-0000-000000000002):\n' "$4"
       exit 0
     fi
-    printf 'No variant specified, falling back to release\nauxiliary kernel collection at %s (BBBB0000-0000-0000-0000-000000000002):\nExtension Information:\n' "$4"
-    printf 'com.apple.driver.HighPointIOP\t1.0\t/Library/Extensions/HighPointIOP.kext\t(CCCC0000-0000-0000-0000-000000000009)\n'
+    _hdr_kind="auxiliary"
+    [ -n "${FAKE_DISK_AUX_CODELESS_25G83:-}" ] && _hdr_kind="Auxiliary"
+    printf 'No variant specified, falling back to release\n%s kernel collection at %s (BBBB0000-0000-0000-0000-000000000002):\nExtension Information:\n' "${_hdr_kind}" "$4"
+    printf 'com.highpoint-tech.kext.HighPointIOP\t4.4.5\t/Library/Extensions/HighPointIOP.kext\t(DDDD0000-0000-0000-0000-000000000001)\n'
+    if [ -n "${FAKE_DISK_AUX_CODELESS_25G83:-}" ]; then
+      printf 'com.apple.driver.AppleMobileDevice\t4.0\t/Library/Apple/System/Library/Extensions/AppleMobileDevice.kext\t(no UUID)\n'
+      printf 'com.highpoint-tech.kext.HighPointRR\t4.22.1\t/Library/Extensions/HighPointRR.kext\t(DDDD0000-0000-0000-0000-000000000002)\n'
+    fi
     if [ -n "${FAKE_DISK_AUX_STALE:-}" ] || [ -f "${FAKE}/aux-next-present" ] \
        || { [ -f "${FAKE}/aux-current-present" ] && [ ! -f "${FAKE}/aux-next-absent" ]; }; then
       printf 'com.apple.driver.AppleIntelTGLGraphics\t16.0.3\t/Library/Extensions/ReimsTGLBoot.kext\t(BBBB0000-0000-0000-0000-000000000002)\n'
@@ -278,6 +284,14 @@ case "$1" in
       'showloaded'|'showloaded --collection aux') : ;;
       'showloaded --collection aux --show all')
         [ -n "${FAKE_AUX_QUERY_RC:-}" ] && exit "${FAKE_AUX_QUERY_RC}"
+        if [ -n "${FAKE_AUX_UNLOADED_25G83:-}" ]; then
+          echo '    0    0 0xffffff7f96626000 0xb000     0xb000     com.highpoint-tech.kext.HighPointIOP (4.4.5) DDDD0000-0000-0000-0000-000000000001 <>'
+          echo '    0    0 ????               ????       ????       com.apple.driver.AppleMobileDevice (4.0) no UUID <>'
+          echo '    0    0 0xffffff7f96635000 0x7e000    0x7e000    com.highpoint-tech.kext.HighPointRR (4.22.1) DDDD0000-0000-0000-0000-000000000002 <>'
+        fi
+        if [ -n "${FAKE_AUX_UNLOADED_TARGET:-}" ]; then
+          echo '    0    0 0xffffff7f96700000 0x4000     0x4000     com.apple.driver.AppleIntelTGLGraphics (16.0.3) BBBB0000-0000-0000-0000-000000000002 <>'
+        fi
         if [ -f "${FAKE}/aux-current-present" ] || [ -n "${FAKE_AUX_STALE:-}" ]; then
           echo '  1 0 0 0 0 com.apple.driver.AppleIntelTGLGraphics (16.0.3) BBBB0000-0000-0000-0000-000000000002 <1>'
           echo '  2 0 0 0 0 lab.reims.ReimsADLManualActivation (0.2.2) AAAA0000-0000-0000-0000-000000000001 <1>'
@@ -681,6 +695,26 @@ round3_regressions() {
   IGPU_EVIDENCE_ROOT="${T}/ro-usb/igpu" FAKE_EV_MKDIR_FAIL="${T}/ro-usb/igpu/results-adl-s-" run
   chk "脏FAT32无法新建证据子目录时自动回退并成功执行" "$?" 0
   ls -d "${T}"/root/evidence/results-adl-s-config-* >/dev/null 2>&1 && ok "脏FAT32回退证据落入系统盘" || no "脏FAT32回退证据未落地"
+
+  # F18/F19: 真机 25G83 AuxKC 含多条 Index=0 未加载扩展（HighPointIOP/HighPointRR）及无代码 ???? no UUID（AppleMobileDevice）时，
+  # 回滚核验、最终基线与安装前清场均正常通过；若目标以 Index=0 未加载残留，则必须拒绝放行。
+  mk; run; reboot_sim
+  printf 'install-failed\n' > "${T}/root/STAGE"
+  : > "${T}/root/KMUTIL_DIRTY"
+  FAKE_AUX_UNLOADED_25G83=1 FAKE_DISK_AUX_CODELESS_25G83=1 run --rollback; chk "25G83未加载AuxKC场景rebuild成功" "$?" 0
+  reboot_sim
+  FAKE_AUX_UNLOADED_25G83=1 FAKE_AUX_UNLOADED_TARGET=1 FAKE_DISK_AUX_CODELESS_25G83=1 run; chk "未加载Index=0目标残留阻断回滚" "$?" 1
+  chk "未加载Index=0目标残留停在rollback-incomplete" "$(stage_now)" rollback-incomplete
+  FAKE_AUX_UNLOADED_25G83=1 FAKE_DISK_AUX_CODELESS_25G83=1 run --rollback; chk "rollback-incomplete再次--rollback恢复排队" "$?" 0
+  reboot_sim
+  FAKE_AUX_UNLOADED_25G83=1 FAKE_DISK_AUX_CODELESS_25G83=1 run; chk "25G83未加载HighPoint+AppleMobileDevice回滚核验通过" "$?" 0
+  chk "25G83未加载AuxKC场景进入rollback-final-reboot" "$(stage_now)" rollback-final-reboot
+  reboot_sim
+  FAKE_AUX_UNLOADED_25G83=1 FAKE_DISK_AUX_CODELESS_25G83=1 run; chk "25G83未加载AuxKC最终基线核验通过" "$?" 0
+  chk "25G83回滚回到start" "$(stage_now)" start
+  FAKE_AUX_UNLOADED_25G83=1 FAKE_DISK_AUX_CODELESS_25G83=1 run; chk "25G83重新配置通过" "$?" 0
+  reboot_sim
+  FAKE_AUX_UNLOADED_25G83=1 FAKE_DISK_AUX_CODELESS_25G83=1 run; chk "25G83未加载AuxKC下第2步安装通过" "$?" 0
 }
 
 if [ "${1:-}" = "--round3-only" ]; then
